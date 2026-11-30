@@ -106,7 +106,10 @@ function mainMenu() {
   const middleRows = [];
 
   for (let index = 1; index < items.length - 1; index += 2) {
-    middleRows.push(items.slice(index, index + 2).map(toButton));
+    // Keep the final item for its own full-width row below. Without this cap,
+    // an odd number of menu items places it in both the last middle row and
+    // the final row.
+    middleRows.push(items.slice(index, Math.min(index + 2, items.length - 1)).map(toButton));
   }
 
   return Markup.keyboard([[toButton(first)], ...middleRows, [toButton(last)]]).resize();
