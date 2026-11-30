@@ -9,14 +9,16 @@ function optionalTelegramChatId(value) {
 
 const START_MENU = [
   { id: 'buy', label: '🛒 خرید کانفیگ', action: 'show_products', style: 'primary', enabled: true },
+  { id: 'trial', label: '🎁 اکانت تست رایگان', action: 'claim_trial', style: 'success', enabled: true },
+
   { id: 'inquiry', label: '🔎 استعلام', action: 'inquiry', enabled: true },
   { id: 'wallet', label: '💳 کیف پول', action: 'wallet', enabled: true },
   { id: 'services', label: '🖥 سرویس‌های من', action: 'my_services', enabled: true },
   { id: 'orders', label: '📦 سفارش‌های من', action: 'my_orders', enabled: true },
   { id: 'renew', label: '🔄 تمدید اشتراک', action: 'renew_subscription', enabled: true },
   { id: 'tutorials', label: '🎬 آموزش اتصال', action: 'connection_tutorials', enabled: true },
-  { id: 'support', label: '💬 پشتیبانی', action: 'support', enabled: true },
-  { id: 'trial', label: '🎁 اکانت تست رایگان', action: 'claim_trial', style: 'success', enabled: true },
+  { id: 'support', label: '💬 پشتیبانی', action: 'support', style: 'danger', enabled: true },
+  // { id: 'trial', label: '🎁 اکانت تست رایگان', action: 'claim_trial', style: 'success', enabled: true },
 ];
 
 function envBoolean(value, fallback = false) {
@@ -52,7 +54,9 @@ function loadDiscountCodes() {
         code: String(item.code || '').trim(),
         value: Number(item.value),
         productIds,
-        country: String(item.country || '').trim().toUpperCase(),
+        country: String(item.country || '')
+          .trim()
+          .toUpperCase(),
         trafficGb: optionalNumber(item.trafficGb ?? item.volumeGb),
         months: optionalNumber(item.months),
         unlimited: item.unlimited === undefined || item.unlimited === null ? null : envBoolean(item.unlimited),
