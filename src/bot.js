@@ -1406,6 +1406,40 @@ bot.on('text', async (ctx, next) => {
   }
 
   if (keyboardPurchase?.step === 'awaiting_discount_code') {
+    // Let Telegram commands reach their command handlers, and keep the reply
+    // keyboard usable while the user is entering or correcting a coupon.
+    if (text.startsWith('/')) return next();
+
+    if (text === 'لغو خرید') {
+      clearPurchase(ctx);
+      delete ctx.session.inquiry;
+      delete ctx.session.support;
+      return ctx.reply('خرید لغو شد.', mainMenu());
+    }
+
+    if (text === 'تأیید و ثبت سفارش') {
+      delete keyboardPurchase.discountCode;
+      keyboardPurchase.step = 'confirm';
+      return confirmOrder(ctx);
+    }
+
+    if (text === '🔄 تغییر نام کاربری') {
+      delete keyboardPurchase.discountCode;
+      delete keyboardPurchase.username;
+      delete keyboardPurchase.profileInboundId;
+      delete keyboardPurchase.profileSubId;
+      return showUsernameOptions(ctx);
+    }
+
+    if (text === 'حذف کد تخفیف') {
+      delete keyboardPurchase.discountCode;
+      return showInvoice(ctx);
+    }
+
+    if (text === '🎟 وارد کردن کد تخفیف') {
+      return ctx.reply('🎟 کد تخفیف را ارسال کن یا /cancel را بزن.');
+    }
+
     const product = getProduct(keyboardPurchase.productId);
     const pricing = product ? getPurchasePricing({ ...keyboardPurchase, discountCode: text }, product, ctx.from.id) : null;
 
