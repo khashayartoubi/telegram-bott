@@ -109,6 +109,10 @@ const migrations = {
   payment_status: "TEXT NOT NULL DEFAULT 'unpaid'",
   provision_status: "TEXT NOT NULL DEFAULT 'not_started'",
   inbound_id: "INTEGER",
+  is_renewal: "INTEGER NOT NULL DEFAULT 0",
+  renewal_of_order_id: "INTEGER",
+  renewal_total_bytes: "REAL",
+  renewal_expiry_time: "INTEGER",
 };
 
 for (const [column, definition] of Object.entries(migrations)) {
@@ -160,7 +164,11 @@ if (hasUniqueEmailConstraint()) {
         country TEXT,
         payment_status TEXT NOT NULL DEFAULT 'unpaid',
         provision_status TEXT NOT NULL DEFAULT 'not_started',
-        inbound_id INTEGER
+        inbound_id INTEGER,
+        is_renewal INTEGER NOT NULL DEFAULT 0,
+        renewal_of_order_id INTEGER,
+        renewal_total_bytes REAL,
+        renewal_expiry_time INTEGER
       );
     `);
 
@@ -292,6 +300,8 @@ function createOrder({
   xuiEmail,
   limitIp,
   inboundId,
+  isRenewal = false,
+  renewalOfOrderId = null,
 }) {
   if (!product || !Number.isInteger(Number(product.id))) {
     throw new Error("Invalid product");
@@ -314,7 +324,9 @@ function createOrder({
       country,
       payment_status,
       provision_status,
-      inbound_id
+      inbound_id,
+      is_renewal,
+      renewal_of_order_id
     )
     VALUES (
       @userId,
@@ -330,7 +342,9 @@ function createOrder({
       @country,
       'unpaid',
       'not_started',
-      @inboundId
+      @inboundId,
+      @isRenewal,
+      @renewalOfOrderId
     )
   `,
     )
@@ -346,6 +360,8 @@ function createOrder({
       unlimited: product.unlimited ? 1 : 0,
       country: product.country || null,
       inboundId: Number(inboundId || product.inboundId),
+      isRenewal: isRenewal ? 1 : 0,
+      renewalOfOrderId: renewalOfOrderId ? Number(renewalOfOrderId) : null,
     });
 
   return getOrder(result.lastInsertRowid);
@@ -366,6 +382,22 @@ function getUserOrders(userId) {
   `,
     )
     .all(Number(userId));
+}
+
+function hasCompletedPurchase(userId) {
+  return Boolean(
+    db
+      .prepare(
+        `SELECT 1 FROM orders
+         WHERE telegram_user_id = ?
+           AND (
+             payment_status = 'paid'
+             OR status IN ('active', 'renewed', 'processing', 'failed')
+           )
+         LIMIT 1`,
+      )
+      .get(Number(userId)),
+  );
 }
 
 function isUsernameTaken(username) {
@@ -404,6 +436,8 @@ function updateOrder(orderId, fields) {
     "duration_months",
     "unlimited",
     "country",
+    "renewal_total_bytes",
+    "renewal_expiry_time",
   ];
 
   const entries = Object.entries(fields).filter(([key]) =>
@@ -514,16 +548,42 @@ function cancelUnpaidOrder(orderId, userId) {
       `
     UPDATE orders
     SET status = 'cancelled',
+        payment_photo_file_id = NULL,
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
       AND telegram_user_id = ?
-      AND status IN ('awaiting_payment', 'rejected')
+      AND status IN ('awaiting_payment', 'payment_review', 'rejected')
       AND payment_status IN ('unpaid', 'rejected')
   `,
     )
     .run(Number(orderId), Number(userId));
 
   return result.changes === 1;
+}
+
+function deleteUnapprovedOrder(orderId, userId) {
+  const result = db
+    .prepare(
+      `DELETE FROM orders
+       WHERE id = ?
+         AND telegram_user_id = ?
+         AND status IN ('awaiting_payment', 'payment_review', 'rejected')
+         AND payment_status IN ('unpaid', 'rejected')`,
+    )
+    .run(Number(orderId), Number(userId));
+
+  return result.changes === 1;
+}
+
+function markPreviousOrdersRenewed(userId, username, exceptOrderId) {
+  db.prepare(
+    `UPDATE orders
+     SET status = 'renewed', updated_at = CURRENT_TIMESTAMP
+     WHERE telegram_user_id = ?
+       AND xui_email = ?
+       AND id != ?
+       AND status = 'active'`,
+  ).run(Number(userId), username, Number(exceptOrderId));
 }
 
 function getPendingOrders() {
@@ -702,6 +762,7 @@ module.exports = {
   createOrder,
   getOrder,
   getUserOrders,
+  hasCompletedPurchase,
   isUsernameTaken,
   updateOrder,
   submitPaymentReceipt,
@@ -709,6 +770,8 @@ module.exports = {
   rejectPayment,
   claimProvision,
   cancelUnpaidOrder,
+  deleteUnapprovedOrder,
+  markPreviousOrdersRenewed,
   getPendingOrders,
 
   getUserProfiles,

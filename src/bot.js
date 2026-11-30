@@ -8,12 +8,13 @@ const products = require('./config/catalog');
 const { USER_LIMIT_OPTIONS, COUNTRIES, isCountryEnabled, isCountryVisible } = require('./config/catalog');
 const texts = require('./config/texts');
 const { createUsername, isValidUsername } = require('./utils/usernames');
-const { START_MENU, TRIAL_ACCOUNT, DISCOUNT_CODES, CONNECTION_TUTORIALS, REQUIRED_CHANNEL, SUPPORT, MAX_SERVICE_PROFILES } = require('./config/features');
+const { START_MENU, TRIAL_ACCOUNT, DISCOUNT_CODES, FIRST_PURCHASE_DISCOUNT, CONNECTION_TUTORIALS, REQUIRED_CHANNEL, SUPPORT, MAX_SERVICE_PROFILES } = require('./config/features');
 
 const {
   createOrder,
   getOrder,
   getUserOrders,
+  hasCompletedPurchase,
   updateOrder,
   getPendingOrders,
   isUsernameTaken,
@@ -22,6 +23,8 @@ const {
   rejectPayment,
   claimProvision,
   cancelUnpaidOrder,
+  deleteUnapprovedOrder,
+  markPreviousOrdersRenewed,
   getUserProfiles,
   getDefaultProfile,
   getUserProfile,
@@ -31,7 +34,7 @@ const {
   sessionStore,
 } = require('./database/db');
 
-const { provisionClient, findClientByIdentifier } = require('./services/xui.service');
+const { provisionClient, findClientByIdentifier, getRenewalTargets } = require('./services/xui.service');
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const ADMIN_ID = Number(process.env.ADMIN_TELEGRAM_ID);
@@ -67,13 +70,9 @@ function formatPrice(price) {
 }
 
 function callbackButton(text, action, tone) {
-  // Telegram does not allow custom inline-button background colours. The
-  // leading colour marker keeps the role clear in every Telegram client.
-  const icons = { primary: '🔵', danger: '🔴', neutral: '⚪', success: '🟢' };
-  const icon = icons[tone] || '';
-  const label = icon && !text.startsWith(icon) ? `${icon} ${text}` : text;
-
-  return { text: label, callback_data: action };
+  // Telegram's Bot API does not expose background-colour settings for inline
+  // buttons. Button tone is kept only as a semantic argument for this helper.
+  return { text, callback_data: action };
 }
 
 function backButton(text = '🔙 بازگشت', action = 'main_menu') {
@@ -93,7 +92,7 @@ function primaryButton(text, action) {
 }
 
 function primaryUrlButton(text, url) {
-  return Markup.button.url(text.startsWith('🔵') ? text : `🔵 ${text}`, url);
+  return Markup.button.url(text, url);
 }
 
 function mainMenu() {
@@ -119,6 +118,20 @@ function fullWidthKeyboard(labels) {
 
 function getProduct(productId) {
   return products.find((product) => String(product.id) === String(productId));
+}
+
+function getLatestActiveOrdersByUsername(userId) {
+  const seenUsernames = new Set();
+  const activeOrders = getUserOrders(userId)
+    .filter((order) => order.status === 'active')
+    .sort((left, right) => Number(right.id) - Number(left.id));
+
+  return activeOrders.filter((order) => {
+    const username = String(order.xui_email || `order-${order.id}`).toLowerCase();
+    if (seenUsernames.has(username)) return false;
+    seenUsernames.add(username);
+    return true;
+  });
 }
 
 function getProductByInbound(inboundId) {
@@ -168,19 +181,44 @@ function calculateProductPrice(basePrice, limitIp) {
   return base + getPriceExtra(limitIp);
 }
 
-function getDiscount({ code, productId, price }) {
-  const discount = DISCOUNT_CODES.find((item) => String(item.code).toUpperCase() === String(code).toUpperCase() && item.enabled !== false);
+function discountMatchesProduct(discount, product) {
+  const productIds = discount.productIds || [];
+  if (productIds.length && !productIds.includes(Number(product.id))) return false;
+  if (discount.country && String(discount.country).toUpperCase() !== String(product.country).toUpperCase()) return false;
+  if (discount.trafficGb !== null && discount.trafficGb !== undefined && Number(discount.trafficGb) !== Number(product.trafficGb)) return false;
+  if (discount.months !== null && discount.months !== undefined && Number(discount.months) !== Number(product.months)) return false;
+  if (discount.unlimited !== null && discount.unlimited !== undefined && Boolean(discount.unlimited) !== Boolean(product.unlimited)) return false;
+  return true;
+}
+
+function getDiscount({ code, userId, product, price }) {
+  const normalizedCode = String(code || '').trim().toUpperCase();
+  if (!normalizedCode) return null;
+
+  let discount;
+  const firstPurchaseCode = String(FIRST_PURCHASE_DISCOUNT.code || '').trim().toUpperCase();
+
+  if (firstPurchaseCode && normalizedCode === firstPurchaseCode) {
+    if (!FIRST_PURCHASE_DISCOUNT.enabled || hasCompletedPurchase(userId) || Number(product.months) !== 1) return null;
+    discount = FIRST_PURCHASE_DISCOUNT;
+  } else {
+    discount = DISCOUNT_CODES.find(
+      (item) =>
+        String(item.code).trim().toUpperCase() === normalizedCode &&
+        item.enabled === true &&
+        discountMatchesProduct(item, product),
+    );
+  }
 
   if (!discount) return null;
 
-  const productIds = discount.productIds || [];
-  if (productIds.length && !productIds.map(Number).includes(Number(productId))) return null;
+  if (!discountMatchesProduct(discount, product)) return null;
 
   const value = Number(discount.value);
   const basePrice = Number(price);
-  if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(basePrice) || basePrice < 0) return null;
+  if (!Number.isFinite(value) || value <= 0 || value > 100 || !Number.isFinite(basePrice) || basePrice < 0) return null;
 
-  const amount = discount.type === 'percent' ? Math.floor((basePrice * value) / 100) : Math.floor(value);
+  const amount = Math.floor((basePrice * value) / 100);
 
   return {
     code: String(discount.code).toUpperCase(),
@@ -188,9 +226,9 @@ function getDiscount({ code, productId, price }) {
   };
 }
 
-function getPurchasePricing(purchase, product) {
+function getPurchasePricing(purchase, product, userId) {
   const beforeDiscount = calculateProductPrice(product.price, purchase.limitIp);
-  const discount = purchase.discountCode ? getDiscount({ code: purchase.discountCode, productId: product.id, price: beforeDiscount }) : null;
+  const discount = purchase.discountCode ? getDiscount({ code: purchase.discountCode, userId, product, price: beforeDiscount }) : null;
 
   return {
     beforeDiscount,
@@ -277,6 +315,7 @@ function getStatusLabel(status) {
     payment_review: 'در انتظار بررسی رسید',
     processing: 'در حال ساخت سرویس',
     active: 'سرویس فعال',
+    renewed: 'تمدیدشده',
     rejected: 'رسید رد شده',
     failed: 'خطا در ساخت سرویس',
     cancelled: 'لغوشده',
@@ -285,11 +324,14 @@ function getStatusLabel(status) {
   return labels[status] || status;
 }
 
-async function showMyOrders(ctx, keyboard = mainMenu()) {
+async function showMyOrders(ctx) {
   const orders = getUserOrders(ctx.from.id);
 
   if (!orders.length) {
-    return ctx.reply('هنوز سفارشی ثبت نکرده‌ای.', keyboard);
+    return ctx.reply(
+      'هنوز سفارشی ثبت نکرده‌ای.',
+      Markup.inlineKeyboard([[primaryButton('🧩 حذف یا ادامه سفارش‌های ناقص', 'manage_incomplete_order')], [backButton()]]),
+    );
   }
 
   const message = orders
@@ -309,19 +351,42 @@ async function showMyOrders(ctx, keyboard = mainMenu()) {
 
   // فقط سفارش‌هایی که هنوز پرداخت آن‌ها تأیید نشده قابل لغو/ویرایش‌اند.
   const buttons = orders
-    .filter((order) => ['awaiting_payment', 'rejected'].includes(order.status))
+    .filter((order) => ['awaiting_payment', 'payment_review', 'rejected'].includes(order.status))
     .slice(0, 10)
     .flatMap((order) => [
-      [primaryButton(`✏️ ویرایش سفارش #${order.id}`, `edit_order_${order.id}`)],
+      ...(['awaiting_payment', 'rejected'].includes(order.status)
+        ? [[primaryButton(`✏️ ویرایش سفارش #${order.id}`, `edit_order_${order.id}`)]]
+        : []),
       [dangerButton(`لغو سفارش #${order.id}`, `cancel_order_${order.id}`)],
     ]);
 
-  if (buttons.length) {
-    buttons.push([backButton()]);
-    return ctx.reply(message, Markup.inlineKeyboard(buttons));
+  buttons.push([primaryButton('🧩 حذف یا ادامه سفارش‌های ناقص', 'manage_incomplete_order')]);
+  buttons.push([backButton()]);
+  return ctx.reply(message, Markup.inlineKeyboard(buttons));
+}
+
+async function beginRenewal(ctx) {
+  clearPurchase(ctx);
+  delete ctx.session.inquiry;
+  delete ctx.session.support;
+  delete ctx.session.orderDeletion;
+  const activeOrders = getLatestActiveOrdersByUsername(ctx.from.id).filter(
+    (order) => order.status === 'active' && order.payment_status === 'paid' && order.provision_status === 'completed',
+  );
+
+  if (!activeOrders.length) {
+    delete ctx.session.renewal;
+    return ctx.reply('سرویس فعالی برای تمدید پیدا نشد. شناسه سفارش سرویس فعال را از «سرویس‌های من» بردار.', mainMenu());
   }
 
-  return ctx.reply(message, keyboard);
+  ctx.session.renewal = { step: 'awaiting_order_id' };
+  const services = activeOrders
+    .map((order) => `🖥 سرویس #${order.id} | ${order.xui_email} | ${order.unlimited ? 'نامحدود' : `${order.traffic_gb} گیگابایت`} | ${order.duration_months} ماه`)
+    .join('\n');
+
+  await ctx.reply(
+    `شناسه سفارش سرویسی را که می‌خواهی تمدید کنی ارسال کن. حجم باقی‌مانده حفظ می‌شود و حجم پلن جدید به آن اضافه خواهد شد.\n\n${services}\n\nبرای انصراف /cancel را بزن.`,
+  );
 }
 
 function getSelectedServerInfo(purchase) {
@@ -445,7 +510,7 @@ async function showInvoice(ctx) {
   purchase.step = 'confirm';
 
   const extraPrice = getPriceExtra(purchase.limitIp);
-  const pricing = getPurchasePricing(purchase, product);
+  const pricing = getPurchasePricing(purchase, product, ctx.from.id);
 
   const usernameType = purchase.profileInboundId ? 'استفاده از Username قبلی' : 'ساخت سرویس جدید';
 
@@ -506,13 +571,14 @@ async function sendPaymentInvoice(ctx, order) {
   ];
 
   await ctx.reply(
-    `💳 اطلاعات پرداخت سفارش شما\n\n` +
+    `${order.is_renewal ? '🔄 اطلاعات پرداخت تمدید اشتراک' : '💳 اطلاعات پرداخت سفارش شما'}\n\n` +
       `شماره سفارش: ${order.id}\n` +
       `کشور سرویس: ${getCountryName(order.country || product.country)}\n` +
       `مدت: ${order.duration_months} ماه\n` +
       `حجم: ${order.unlimited ? 'نامحدود' : `${order.traffic_gb} گیگابایت`}\n` +
       `تعداد کاربران: ${getUserLimitLabel(order.limit_ip)}\n` +
       `Username: ${order.xui_email}\n\n` +
+      (order.is_renewal ? `🔄 در این تمدید، حجم استفاده‌نشده حفظ و حجم پلن جدید به آن اضافه می‌شود.\n\n` : '') +
       `مبلغ قابل پرداخت: ${formatPrice(order.price)}\n\n` +
       paymentDetails +
       `پس از واریز، تصویر رسید را به‌صورت عکس در همین گفتگو ارسال کن.`,
@@ -628,6 +694,30 @@ async function createAndDeliverService(orderId, adminCtx) {
     const durationDays = Number(order.duration_months) * 30;
 
     const trafficGb = Number(order.traffic_gb || 0);
+    let renewalTargets = null;
+
+    if (order.is_renewal) {
+      const hasSavedTargets =
+        order.renewal_total_bytes !== null &&
+        order.renewal_total_bytes !== undefined &&
+        Number.isFinite(Number(order.renewal_total_bytes)) &&
+        Number(order.renewal_expiry_time) > 0;
+
+      renewalTargets = hasSavedTargets
+        ? { totalGB: Number(order.renewal_total_bytes), expiryTime: Number(order.renewal_expiry_time) }
+        : await getRenewalTargets({
+            email: order.xui_email,
+            durationDays,
+            trafficGb,
+            unlimited: Boolean(order.unlimited),
+          });
+
+      updateOrder(orderId, {
+        renewal_total_bytes: renewalTargets.totalGB,
+        renewal_expiry_time: renewalTargets.expiryTime,
+      });
+      order = getOrder(orderId);
+    }
 
     const result = await provisionClient({
       email: order.xui_email,
@@ -639,6 +729,9 @@ async function createAndDeliverService(orderId, adminCtx) {
       trafficGb,
       limitIp: Number(order.limit_ip),
       countryCode: order.country || product.country,
+      ...(renewalTargets
+        ? { targetTotalGB: renewalTargets.totalGB, targetExpiryTime: renewalTargets.expiryTime }
+        : {}),
     });
 
     // Save or update the user's service profile.
@@ -649,6 +742,10 @@ async function createAndDeliverService(orderId, adminCtx) {
       subId: result.subId,
       inboundId: result.inboundId,
     });
+
+    if (order.is_renewal) {
+      markPreviousOrdersRenewed(order.telegram_user_id, result.email, order.id);
+    }
 
     updateOrder(orderId, {
       status: 'active',
@@ -662,10 +759,12 @@ async function createAndDeliverService(orderId, adminCtx) {
       `پرداخت شما تأیید شد.\n\n` +
       `شماره سفارش: ${order.id}\n` +
       `👤 Username: ${result.email}\n` +
-      `📦 حجم جدید: ${order.unlimited ? 'نامحدود' : `${trafficGb} گیگابایت`}\n` +
-      `⏳ مدت جدید: ${durationDays} روز\n` +
+      `📦 حجم پلن: ${order.unlimited ? 'نامحدود' : `${trafficGb} گیگابایت`}\n` +
+      `⏳ مدت اضافه‌شده: ${durationDays} روز\n` +
       `👥 تعداد کاربران: ${getUserLimitLabel(order.limit_ip)}\n\n` +
-      `حجم و اعتبار قبلی این Username جایگزین شده‌اند.\n` +
+      (order.is_renewal
+        ? `حجم باقی‌مانده حفظ شد و حجم پلن جدید به سهمیه قبلی اضافه شد. مدت تمدید از پایان اعتبار قبلی محاسبه شد.\n`
+        : `حجم و اعتبار قبلی این Username جایگزین شده‌اند.\n`) +
       `شناسه اتصال و لینک قبلی حفظ شده‌اند.\n\n` +
       `برای نمایش حجم در V2Box، لینک اشتراک را اضافه یا QR آن را اسکن کن.`;
 
@@ -712,6 +811,10 @@ async function createAndDeliverService(orderId, adminCtx) {
 
 bot.start(async (ctx) => {
   clearPurchase(ctx);
+  delete ctx.session.inquiry;
+  delete ctx.session.support;
+  delete ctx.session.renewal;
+  delete ctx.session.orderDeletion;
 
   await ctx.reply(texts.start.welcome, mainMenu());
 });
@@ -730,13 +833,17 @@ registerMenuHandler('buy', async (ctx) => {
   if (await ensureRequiredChannelMembership(ctx)) await showProductSelector(ctx);
 });
 registerMenuHandler('inquiry', async (ctx) => {
+  clearPurchase(ctx);
+  delete ctx.session.support;
+  delete ctx.session.renewal;
+  delete ctx.session.orderDeletion;
   ctx.session.inquiry = true;
   await ctx.reply(texts.start.inquiry, mainMenu());
 });
 registerMenuHandler('wallet', async (ctx) => ctx.reply(texts.start.wallet, mainMenu()));
 registerMenuHandler('services', async (ctx) => {
   // Keep the same output as the inline action, without faking a callback query.
-  const orders = getUserOrders(ctx.from.id).filter((order) => order.status === 'active');
+  const orders = getLatestActiveOrdersByUsername(ctx.from.id);
   const trial = getTrialAccount(ctx.from.id);
   if (!orders.length && !trial) return ctx.reply('🖥 هنوز سرویس فعالی نداری.', mainMenu());
   const list = orders.map((order) => `🖥 سرویس #${order.id}\n👤 ${order.xui_email}\n📦 ${order.unlimited ? 'نامحدود' : `${order.traffic_gb} گیگابایت`}`);
@@ -744,6 +851,7 @@ registerMenuHandler('services', async (ctx) => {
   await ctx.reply(list.join('\n\n'), mainMenu());
 });
 registerMenuHandler('orders', async (ctx) => showMyOrders(ctx));
+registerMenuHandler('renew', async (ctx) => beginRenewal(ctx));
 registerMenuHandler('tutorials', async (ctx) => {
   const tutorials = CONNECTION_TUTORIALS.filter((item) => item.enabled !== false && item.url);
 
@@ -756,6 +864,10 @@ registerMenuHandler('trial', async (ctx) => claimTrial(ctx));
 
 bot.action('inquiry', async (ctx) => {
   await ctx.answerCbQuery();
+  clearPurchase(ctx);
+  delete ctx.session.support;
+  delete ctx.session.renewal;
+  delete ctx.session.orderDeletion;
   ctx.session.inquiry = true;
   await ctx.reply(texts.start.inquiry, Markup.inlineKeyboard([[backButton()]]));
 });
@@ -816,6 +928,10 @@ bot.action('claim_trial', async (ctx) => {
 
 async function showProductSelector(ctx) {
   clearPurchase(ctx);
+  delete ctx.session.inquiry;
+  delete ctx.session.support;
+  delete ctx.session.renewal;
+  delete ctx.session.orderDeletion;
 
   const countries = [
     ...new Map(
@@ -1076,6 +1192,7 @@ bot.action('username_custom', async (ctx) => {
   }
 
   purchase.step = 'awaiting_username';
+  delete ctx.session.inquiry;
 
   await ctx.reply(texts.username.prompt);
 });
@@ -1128,12 +1245,87 @@ bot.on('text', async (ctx, next) => {
     }
   }
 
+  if (ctx.session?.orderDeletion?.step === 'awaiting_order_id') {
+    if (text.startsWith('/')) return next();
+    const orderId = Number(text.replace(/^#/, ''));
+
+    if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+      return ctx.reply('شناسه سفارش باید یک عدد مثبت باشد. دوباره شناسه را وارد کن یا /cancel را بزن.');
+    }
+
+    const order = getOrder(orderId);
+    const canManageOrder =
+      order &&
+      Number(order.telegram_user_id) === Number(ctx.from.id) &&
+      ['awaiting_payment', 'payment_review', 'rejected'].includes(order.status) &&
+      ['unpaid', 'rejected'].includes(order.payment_status);
+
+    if (!canManageOrder) {
+      return ctx.reply('این سفارش پیدا نشد یا پرداختش قبلاً تأیید شده است. شناسه سفارش ناقص دیگری وارد کن یا /cancel را بزن.');
+    }
+
+    delete ctx.session.orderDeletion;
+    const isUnderReview = order.status === 'payment_review';
+    return ctx.reply(
+      isUnderReview
+        ? `رسید سفارش #${orderId} ارسال شده و در انتظار بررسی ادمین است. در صورت نیاز می‌توانی فقط آن را حذف کنی.`
+        : `سفارش #${orderId} پیدا شد. می‌توانی پرداخت را ادامه بدهی یا سفارش را کامل حذف کنی.`,
+      Markup.inlineKeyboard([
+        ...(isUnderReview
+          ? []
+          : [[successButton('ادامه سفارش و مشاهده پرداخت', `resume_order_${orderId}`)]]),
+        [dangerButton('حذف کامل سفارش', `delete_order_${orderId}`)],
+        [backButton('انصراف', 'main_menu')],
+      ]),
+    );
+  }
+
+  if (ctx.session?.renewal?.step === 'awaiting_order_id') {
+    if (text.startsWith('/')) return next();
+    const orderId = Number(text.replace(/^#/, ''));
+
+    if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+      return ctx.reply('شناسه سفارش باید یک عدد مثبت باشد. شناسه سرویس را دوباره وارد کن یا /cancel را بزن.');
+    }
+
+    const order = getOrder(orderId);
+    if (
+      !order ||
+      Number(order.telegram_user_id) !== Number(ctx.from.id) ||
+      order.status !== 'active' ||
+      order.payment_status !== 'paid' ||
+      order.provision_status !== 'completed'
+    ) {
+      return ctx.reply('سرویس فعالی با این شناسه در حساب تو پیدا نشد. شناسهٔ یکی از سرویس‌های فعال را وارد کن یا /cancel را بزن.');
+    }
+
+    const product = getProduct(order.product_id);
+    if (!product) {
+      return ctx.reply('اطلاعات پلن این سرویس در دسترس نیست؛ با پشتیبانی تماس بگیر.');
+    }
+
+    ctx.session.renewal = { step: 'confirm', orderId };
+    const renewalPrice = calculateProductPrice(product.price, Number(order.limit_ip));
+    return ctx.reply(
+      `🔄 پیش‌فاکتور تمدید اشتراک\n\n` +
+        `شناسه سرویس: #${order.id}\n` +
+        `Username: ${order.xui_email}\n` +
+        `پلن تمدید: ${product.trafficLabel} | ${product.duration}\n` +
+        `مبلغ تمدید: ${formatPrice(renewalPrice)}\n\n` +
+        `اعتبار باقی‌مانده به زمان جدید اضافه می‌شود و حجم باقی‌مانده همراه با ${product.trafficLabel} حجم جدید حفظ خواهد شد.`,
+      Markup.inlineKeyboard([
+        [successButton('تأیید و ثبت سفارش تمدید', `renew_confirm_${order.id}`)],
+        [backButton('لغو تمدید', 'renew_cancel')],
+      ]),
+    );
+  }
+
   if (keyboardPurchase?.step === 'awaiting_discount_code') {
     const product = getProduct(keyboardPurchase.productId);
-    const pricing = product ? getPurchasePricing({ ...keyboardPurchase, discountCode: text }, product) : null;
+    const pricing = product ? getPurchasePricing({ ...keyboardPurchase, discountCode: text }, product, ctx.from.id) : null;
 
     if (!pricing?.discount) {
-      return ctx.reply('این کد تخفیف معتبر نیست یا برای پلن انتخاب‌شده فعال نیست. دوباره وارد کن یا /cancel را بزن.');
+      return ctx.reply('این کد تخفیف معتبر نیست، غیرفعال است، قبلاً استفاده شده یا برای این پلن فعال نیست. دوباره وارد کن یا /cancel را بزن.');
     }
 
     keyboardPurchase.discountCode = pricing.discount.code;
@@ -1204,7 +1396,7 @@ bot.on('text', async (ctx, next) => {
     }
   }
 
-  if (ctx.session?.inquiry) {
+  if (ctx.session?.inquiry && !keyboardPurchase) {
     const link = ctx.message.text.trim();
     if (link.startsWith('/')) return next();
 
@@ -1262,6 +1454,7 @@ bot.on('text', async (ctx, next) => {
   purchase.profileInboundId = null;
   purchase.profileSubId = null;
   purchase.step = 'confirm';
+  delete ctx.session.inquiry;
 
   await showInvoice(ctx);
 });
@@ -1326,7 +1519,13 @@ bot.action('confirm_order', async (ctx) => {
   const selectedInboundId = Number(product.inboundId);
 
   const extraPrice = getPriceExtra(purchase.limitIp);
-  const pricing = getPurchasePricing(purchase, product);
+  const pricing = getPurchasePricing(purchase, product, ctx.from.id);
+
+  if (purchase.discountCode && !pricing.discount) {
+    delete purchase.discountCode;
+    await ctx.answerCbQuery('این کد دیگر قابل استفاده نیست؛ پیش‌فاکتور به‌روز شد.', { show_alert: true });
+    return showInvoice(ctx);
+  }
 
   const orderProduct = {
     ...product,
@@ -1367,9 +1566,128 @@ bot.action('confirm_order', async (ctx) => {
   }
 });
 
+bot.action(/^renew_confirm_(\d+)$/, async (ctx) => {
+  const orderId = Number(ctx.match[1]);
+  const parentOrder = getOrder(orderId);
+  const renewal = ctx.session?.renewal;
+
+  if (!renewal || renewal.step !== 'confirm' || Number(renewal.orderId) !== orderId) {
+    return ctx.answerCbQuery('مرحله تمدید معتبر نیست؛ دوباره از منو شروع کن.', { show_alert: true });
+  }
+
+  if (
+    !parentOrder ||
+    Number(parentOrder.telegram_user_id) !== Number(ctx.from.id) ||
+    parentOrder.status !== 'active' ||
+    parentOrder.payment_status !== 'paid' ||
+    parentOrder.provision_status !== 'completed'
+  ) {
+    delete ctx.session.renewal;
+    return ctx.answerCbQuery('این سرویس دیگر برای تمدید فعال نیست.', { show_alert: true });
+  }
+
+  const existingOpenOrder = getUserOrders(ctx.from.id).find((order) => ['awaiting_payment', 'payment_review'].includes(order.status));
+  if (existingOpenOrder) {
+    return ctx.answerCbQuery(`ابتدا وضعیت سفارش ${existingOpenOrder.id} را مشخص کن.`, { show_alert: true });
+  }
+
+  const product = getProduct(parentOrder.product_id);
+  if (!product) {
+    return ctx.answerCbQuery('اطلاعات پلن پیدا نشد.', { show_alert: true });
+  }
+
+  const renewalProduct = {
+    ...product,
+    price: calculateProductPrice(product.price, Number(parentOrder.limit_ip)),
+    trafficGb: Number(parentOrder.traffic_gb ?? product.trafficGb),
+    months: Number(parentOrder.duration_months ?? product.months),
+    unlimited: Boolean(parentOrder.unlimited),
+    country: parentOrder.country || product.country,
+    inboundId: Number(parentOrder.inbound_id || product.inboundId),
+  };
+
+  let order;
+  try {
+    order = createOrder({
+      userId: ctx.from.id,
+      telegramUsername: ctx.from.username,
+      product: renewalProduct,
+      xuiEmail: parentOrder.xui_email,
+      limitIp: Number(parentOrder.limit_ip),
+      inboundId: renewalProduct.inboundId,
+      isRenewal: true,
+      renewalOfOrderId: parentOrder.id,
+    });
+  } catch (error) {
+    console.error('Create renewal order failed:', error);
+    return ctx.answerCbQuery('ثبت سفارش تمدید انجام نشد. دوباره تلاش کن.', { show_alert: true });
+  }
+
+  delete ctx.session.renewal;
+  await ctx.answerCbQuery('سفارش تمدید ثبت شد.');
+
+  try {
+    await sendPaymentInvoice(ctx, order);
+  } catch (error) {
+    console.error('Renewal invoice error:', error);
+    await ctx.reply(`سفارش تمدید ${order.id} ثبت شد، اما اطلاعات پرداخت ارسال نشد. با پشتیبانی تماس بگیر.`);
+  }
+});
+
 // --------------------------------------------------
 // Cancel order / purchase
 // --------------------------------------------------
+
+bot.action('manage_incomplete_order', async (ctx) => {
+  await ctx.answerCbQuery();
+  clearPurchase(ctx);
+  delete ctx.session.inquiry;
+  delete ctx.session.support;
+  delete ctx.session.renewal;
+  ctx.session.orderDeletion = { step: 'awaiting_order_id' };
+  await ctx.reply('شناسه سفارش ناقص را وارد کن. سپس می‌توانی همان سفارش را ادامه بدهی یا آن را حذف کنی. فقط سفارش‌هایی که پرداختشان هنوز تأیید نشده قابل مدیریت هستند. برای انصراف /cancel را بزن.');
+});
+
+bot.action(/^resume_order_(\d+)$/, async (ctx) => {
+  const orderId = Number(ctx.match[1]);
+  const order = getOrder(orderId);
+
+  if (
+    !order ||
+    Number(order.telegram_user_id) !== Number(ctx.from.id) ||
+    !['awaiting_payment', 'rejected'].includes(order.status) ||
+    !['unpaid', 'rejected'].includes(order.payment_status)
+  ) {
+    return ctx.answerCbQuery('این سفارش دیگر قابل ادامه نیست.', { show_alert: true });
+  }
+
+  await ctx.answerCbQuery('اطلاعات پرداخت ارسال شد.');
+
+  try {
+    await sendPaymentInvoice(ctx, order);
+  } catch (error) {
+    console.error('Resume order invoice error:', error);
+    await ctx.reply('ارسال اطلاعات پرداخت انجام نشد. با پشتیبانی تماس بگیر.');
+  }
+});
+
+bot.action(/^delete_order_(\d+)$/, async (ctx) => {
+  const orderId = Number(ctx.match[1]);
+  const order = getOrder(orderId);
+
+  if (!order || Number(order.telegram_user_id) !== Number(ctx.from.id) || !deleteUnapprovedOrder(orderId, ctx.from.id)) {
+    return ctx.answerCbQuery('این سفارش دیگر قابل حذف نیست.', { show_alert: true });
+  }
+
+  await ctx.answerCbQuery('سفارش حذف شد.');
+  await ctx.reply(`سفارش #${orderId} حذف شد.`, mainMenu());
+});
+
+bot.action('renew_cancel', async (ctx) => {
+  await ctx.answerCbQuery();
+  delete ctx.session.renewal;
+  await ctx.reply('فرایند تمدید لغو شد.', mainMenu());
+});
 
 bot.action(/^cancel_order_(\d+)$/, async (ctx) => {
   const orderId = Number(ctx.match[1]);
@@ -1433,12 +1751,20 @@ bot.action('cancel_purchase', async (ctx) => {
   await ctx.answerCbQuery();
 
   clearPurchase(ctx);
+  delete ctx.session.inquiry;
+  delete ctx.session.support;
+  delete ctx.session.renewal;
+  delete ctx.session.orderDeletion;
 
   await ctx.reply('خرید لغو شد.', mainMenu());
 });
 
 bot.command('cancel', async (ctx) => {
   clearPurchase(ctx);
+  delete ctx.session.inquiry;
+  delete ctx.session.support;
+  delete ctx.session.renewal;
+  delete ctx.session.orderDeletion;
 
   await ctx.reply('فرایند خرید لغو شد.', mainMenu());
 });
@@ -1478,6 +1804,7 @@ bot.on('photo', async (ctx) => {
       `حجم: ${order.unlimited ? 'نامحدود' : `${order.traffic_gb} گیگابایت`}\n` +
       `تعداد کاربران: ${getUserLimitLabel(order.limit_ip)}\n` +
       `Username سرویس: ${order.xui_email}\n` +
+      (order.is_renewal ? `نوع سفارش: تمدید سرویس #${order.renewal_of_order_id}\n` : '') +
       `مبلغ: ${formatPrice(order.price)}\n\n` +
       `وضعیت: در انتظار بررسی`;
 
@@ -1593,7 +1920,7 @@ bot.hears(/^\/retry_(\d+)(?:@\w+)?$/, async (ctx) => {
 bot.action('my_services', async (ctx) => {
   await ctx.answerCbQuery();
 
-  const orders = getUserOrders(ctx.from.id).filter((order) => order.status === 'active');
+  const orders = getLatestActiveOrdersByUsername(ctx.from.id);
   const trial = getTrialAccount(ctx.from.id);
 
   if (!orders.length && !trial) {
@@ -1611,7 +1938,7 @@ bot.action('my_services', async (ctx) => {
 
 bot.action('my_orders', async (ctx) => {
   await ctx.answerCbQuery();
-  await showMyOrders(ctx, Markup.inlineKeyboard([[backButton()]]));
+  await showMyOrders(ctx);
 });
 
 // --------------------------------------------------
@@ -1634,6 +1961,7 @@ bot.command('orders', async (ctx) => {
     .map(
       (order) =>
         `#${order.id}\n` +
+        (order.is_renewal ? `Type: Renewal of #${order.renewal_of_order_id}\n` : '') +
         `User: ${order.telegram_user_id}\n` +
         `Username: ${order.xui_email || 'ندارد'}\n` +
         `Price: ${formatPrice(order.price || 0)}\n` +
@@ -1677,6 +2005,8 @@ bot.action('main_menu', async (ctx) => {
   await ctx.answerCbQuery();
 
   clearPurchase(ctx);
+  delete ctx.session.renewal;
+  delete ctx.session.orderDeletion;
   delete ctx.session.inquiry;
   delete ctx.session.support;
 
@@ -1684,6 +2014,10 @@ bot.action('main_menu', async (ctx) => {
 });
 
 async function startSupport(ctx) {
+  clearPurchase(ctx);
+  delete ctx.session.inquiry;
+  delete ctx.session.renewal;
+  delete ctx.session.orderDeletion;
   ctx.session.support = true;
 
   await ctx.reply(

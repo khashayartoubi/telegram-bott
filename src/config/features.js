@@ -10,20 +10,87 @@ function optionalTelegramChatId(value) {
 const START_MENU = [
   { id: 'buy', label: '🛒 خرید کانفیگ', action: 'show_products', style: 'primary', enabled: true },
   { id: 'inquiry', label: '🔎 استعلام', action: 'inquiry', enabled: true },
-  { id: 'wallet', label: '👛 کیف پول', action: 'wallet', enabled: true },
+  { id: 'wallet', label: '💳 کیف پول', action: 'wallet', enabled: true },
   { id: 'services', label: '🖥 سرویس‌های من', action: 'my_services', enabled: true },
-  { id: 'orders', label: '🧾 سفارش‌های من', action: 'my_orders', enabled: true },
+  { id: 'orders', label: '📦 سفارش‌های من', action: 'my_orders', enabled: true },
+  { id: 'renew', label: '🔄 تمدید اشتراک', action: 'renew_subscription', enabled: true },
   { id: 'tutorials', label: '🎬 آموزش اتصال', action: 'connection_tutorials', enabled: true },
   { id: 'support', label: '💬 پشتیبانی', action: 'support', enabled: true },
   { id: 'trial', label: '🎁 اکانت تست رایگان', action: 'claim_trial', style: 'success', enabled: true },
 ];
 
-// کدهای تخفیف: amount مبلغِ تومان و percent درصد تخفیف است.
-// productIds خالی یعنی کد روی همهٔ پلن‌ها فعال است. شناسهٔ هر پلن در catalog.js است.
-const DISCOUNT_CODES = [
-  // { code: 'WELCOME10', type: 'percent', value: 10, productIds: [], enabled: true },
-  // { code: 'NL50000', type: 'amount', value: 50_000, productIds: [21, 22], enabled: true },
-];
+function envBoolean(value, fallback = false) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  return ['1', 'true', 'yes', 'on'].includes(String(value).trim().toLowerCase());
+}
+
+function optionalNumber(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : Number.NaN;
+}
+
+function loadDiscountCodes() {
+  let discountCodes = [];
+  const rawCodes = process.env.DISCOUNT_CODES_JSON?.trim();
+  if (rawCodes) {
+    let codes;
+    try {
+      codes = JSON.parse(rawCodes);
+    } catch (error) {
+      throw new Error(`DISCOUNT_CODES_JSON must be valid JSON: ${error.message}`);
+    }
+    if (!Array.isArray(codes)) throw new Error('DISCOUNT_CODES_JSON must contain a JSON array');
+
+    discountCodes = codes.map((item, index) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error(`DISCOUNT_CODES_JSON item ${index + 1} must be an object`);
+      }
+      const productId = optionalNumber(item.productId);
+      const productIds = Array.isArray(item.productIds) ? item.productIds.map(Number) : productId === null ? [] : [productId];
+      return {
+        code: String(item.code || '').trim(),
+        value: Number(item.value),
+        productIds,
+        country: String(item.country || '').trim().toUpperCase(),
+        trafficGb: optionalNumber(item.trafficGb ?? item.volumeGb),
+        months: optionalNumber(item.months),
+        unlimited: item.unlimited === undefined || item.unlimited === null ? null : envBoolean(item.unlimited),
+        enabled: envBoolean(item.enable ?? item.enabled),
+      };
+    });
+  }
+
+  // Keep the original one-code variables usable alongside the JSON list.
+  const code = process.env.DISCOUNT_CODE?.trim() || '';
+  if (code && !discountCodes.some((item) => item.code.toUpperCase() === code.toUpperCase())) {
+    const rawProductId = process.env.DISCOUNT_PRODUCT_ID?.trim() || '';
+    const productId = rawProductId ? Number(rawProductId) : 0;
+    const productIds = !rawProductId || productId === 0 ? [] : Number.isInteger(productId) && productId > 0 ? [productId] : [Number.NaN];
+
+    discountCodes.push({
+      code,
+      value: Number(process.env.DISCOUNT_VALUE),
+      productIds,
+      country: '',
+      trafficGb: null,
+      months: null,
+      unlimited: null,
+      enabled: envBoolean(process.env.DISCOUNT_ENABLE || process.env.DISCOUNT_ENABLED),
+    });
+  }
+
+  return discountCodes;
+}
+
+const DISCOUNT_CODES = loadDiscountCodes();
+
+// این کد برای هر کاربر فقط پیش از اولین خرید پرداخت‌شده و روی پلن یک‌ماهه معتبر است.
+const FIRST_PURCHASE_DISCOUNT = {
+  code: process.env.FIRST_PURCHASE_DISCOUNT_CODE?.trim() || '',
+  value: Number(process.env.FIRST_PURCHASE_DISCOUNT_VALUE),
+  enabled: envBoolean(process.env.FIRST_PURCHASE_DISCOUNT_ENABLE || process.env.FIRST_PURCHASE_DISCOUNT_ENABLED, true),
+};
 
 // لینک ویدیوی آموزش را وارد و enabled را true کن؛ هر تعداد مورد می‌توانی اضافه کنی.
 const CONNECTION_TUTORIALS = [
@@ -66,6 +133,7 @@ module.exports = {
   START_MENU,
   TRIAL_ACCOUNT,
   DISCOUNT_CODES,
+  FIRST_PURCHASE_DISCOUNT,
   CONNECTION_TUTORIALS,
   REQUIRED_CHANNEL,
   SUPPORT,

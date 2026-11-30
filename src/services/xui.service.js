@@ -20,21 +20,15 @@ function parseJson(value) {
 }
 
 function getClientStats(inbound, client) {
-  const candidates = [
-    inbound.clientStats,
-    inbound.client_stats,
-    inbound.clients,
-  ].map(parseJson);
+  const candidates = [inbound.clientStats, inbound.client_stats, inbound.clients].map(parseJson);
 
   for (const list of candidates) {
     if (!Array.isArray(list)) continue;
 
-    const stats = list.find((item) =>
-      item && (
-        String(item.email || '') === String(client.email || '') ||
-        String(item.id || '') === String(client.id || '') ||
-        String(item.subId || '') === String(client.subId || '')
-      ),
+    const stats = list.find(
+      (item) =>
+        item &&
+        (String(item.email || '') === String(client.email || '') || String(item.id || '') === String(client.id || '') || String(item.subId || '') === String(client.subId || '')),
     );
 
     if (stats) return stats;
@@ -119,7 +113,10 @@ function withLinkRemark(link, remark) {
   if (link.toLowerCase().startsWith('vmess://')) {
     try {
       const encoded = link.slice('vmess://'.length).trim();
-      const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(encoded.length / 4) * 4, '=');
+      const normalized = encoded
+        .replace(/-/g, '+')
+        .replace(/_/g, '/')
+        .padEnd(Math.ceil(encoded.length / 4) * 4, '=');
       const config = JSON.parse(Buffer.from(normalized, 'base64').toString('utf8'));
 
       config.ps = remark;
@@ -257,10 +254,39 @@ async function validateInbounds(inboundIds) {
   });
 }
 
-function buildClient({ existing, email, subId, telegramId, durationDays, trafficGb, limitIp, countryCode }) {
-  const expiryTime = Date.now() + Number(durationDays) * 24 * 60 * 60 * 1000;
+function normalizeExpiryTime(value) {
+  let expiryTime = Number(value);
+  if (!Number.isFinite(expiryTime) || expiryTime < 0) {
+    throw new Error('Existing client has an invalid expiry time');
+  }
+  if (expiryTime > 0 && expiryTime < 100_000_000_000) expiryTime *= 1000;
+  return expiryTime;
+}
 
-  const totalGB = Number(trafficGb) * 1024 * 1024 * 1024;
+async function getRenewalTargets({ email, durationDays, trafficGb, unlimited = false }) {
+  const existing = await findClient(email);
+  if (!existing) throw new Error(`Cannot renew missing client ${email}`);
+
+  const currentTotalGB = Number(existing.totalGB ?? existing.total ?? 0);
+  if (!Number.isFinite(currentTotalGB) || currentTotalGB < 0) {
+    throw new Error('Existing client has an invalid traffic quota');
+  }
+
+  // 3x-ui stores the quota and consumed traffic separately. Increasing the
+  // quota by the package size leaves the existing consumed counters intact,
+  // so the user's unused traffic remains available after renewal.
+  const addedTotalGB = Number(trafficGb) * 1024 * 1024 * 1024;
+  const totalGB = unlimited || currentTotalGB === 0 ? 0 : currentTotalGB + addedTotalGB;
+  const currentExpiry = normalizeExpiryTime(existing.expiryTime);
+  const expiryTime = Math.max(Date.now(), currentExpiry) + Number(durationDays) * 24 * 60 * 60 * 1000;
+
+  return { totalGB, expiryTime };
+}
+
+function buildClient({ existing, email, subId, telegramId, durationDays, trafficGb, limitIp, countryCode, targetTotalGB, targetExpiryTime }) {
+  const expiryTime = targetExpiryTime === undefined || targetExpiryTime === null ? Date.now() + Number(durationDays) * 24 * 60 * 60 * 1000 : normalizeExpiryTime(targetExpiryTime);
+
+  const totalGB = targetTotalGB === undefined || targetTotalGB === null ? Number(trafficGb) * 1024 * 1024 * 1024 : Number(targetTotalGB);
 
   return {
     id: existing?.id || crypto.randomUUID(),
@@ -347,7 +373,7 @@ async function updateClient(inboundId, client) {
 }
 
 async function createOrUpdateClient(options) {
-  const { email, subId, inboundId, inboundIds = [], telegramId, durationDays, trafficGb = 0, limitIp = 0, countryCode } = options;
+  const { email, subId, inboundId, telegramId, durationDays, trafficGb = 0, limitIp = 0, countryCode, targetTotalGB, targetExpiryTime } = options;
 
   const existing = await findClient(email);
 
@@ -366,11 +392,16 @@ async function createOrUpdateClient(options) {
     trafficGb,
     limitIp,
     countryCode,
+    targetTotalGB,
+    targetExpiryTime,
   });
 
   if (existing) {
     await updateClient(targetInboundId, client);
-    await attachClient(email, targetInboundIds.filter((id) => id !== targetInboundId));
+    await attachClient(
+      email,
+      targetInboundIds.filter((id) => id !== targetInboundId),
+    );
   } else {
     await addClient(targetInboundIds, client);
   }
@@ -467,5 +498,6 @@ module.exports = {
   getClient,
   findClient,
   findClientByIdentifier,
+  getRenewalTargets,
   provisionClient,
 };
