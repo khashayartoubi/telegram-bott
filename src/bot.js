@@ -401,11 +401,27 @@ async function beginRenewal(ctx) {
 
   ctx.session.renewal = { step: 'awaiting_order_id' };
   const services = activeOrders
-    .map((order) => `🖥 سرویس #${order.id} | ${order.xui_email} | ${order.unlimited ? 'نامحدود' : `${order.traffic_gb} گیگابایت`} | ${order.duration_months} ماه`)
-    .join('\n');
+    .map((order) => {
+      const product = getProduct(order.product_id);
+      const orderId = `\u2066#${order.id}\u2069`;
+      const username = `\u2066${order.xui_email || 'نامشخص'}\u2069`;
+      const traffic = order.unlimited
+        ? 'نامحدود'
+        : `\u2066${Number(order.traffic_gb)}\u2069 گیگابایت`;
+      const months = `\u2066${Number(order.duration_months)}\u2069 ماه`;
+
+      return (
+        `🔹 شناسه سرویس: ${orderId}\n` +
+        `👤 نام کاربری: ${username}\n` +
+        `🌍 کشور: ${product?.countryName || getCountryName(order.country)}\n` +
+        `📦 حجم پلن: ${traffic}\n` +
+        `⏳ مدت پلن: ${months}`
+      );
+    })
+    .join('\n\n──────────────\n\n');
 
   await ctx.reply(
-    `شناسه سفارش سرویسی را که می‌خواهی تمدید کنی ارسال کن. حجم باقی‌مانده حفظ می‌شود و حجم پلن جدید به آن اضافه خواهد شد.\n\n${services}\n\nبرای انصراف /cancel را بزن.`,
+    `شناسهٔ سرویسی را که می‌خواهی تمدید کنی ارسال کن. مشخصات هر سرویس جداگانه نوشته شده است.\nحجم باقی‌مانده حفظ می‌شود و حجم پلن جدید به آن اضافه خواهد شد.\n\n${services}\n\nبرای انصراف /cancel را بزن.`,
   );
 }
 
