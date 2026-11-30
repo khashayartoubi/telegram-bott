@@ -112,8 +112,25 @@ function mainMenu() {
   return Markup.keyboard([[toButton(first)], ...middleRows, [toButton(last)]]).resize();
 }
 
-function fullWidthKeyboard(labels) {
-  return Markup.keyboard(labels.map((label) => [label])).resize();
+function getReplyButtonStyle(label) {
+  const text = typeof label === 'string' ? label : label.text;
+
+  if (/حذف|لغو|انصراف/.test(text)) return 'danger';
+  if (/بازگشت/.test(text)) return 'primary';
+  if (/تأیید|ثبت سفارش/.test(text)) return 'success';
+
+  return undefined;
+}
+
+function fullWidthKeyboard(buttons) {
+  return Markup.keyboard(
+    buttons.map((button) => {
+      const text = typeof button === 'string' ? button : button.text;
+      const style = typeof button === 'string' ? getReplyButtonStyle(button) : button.style || getReplyButtonStyle(button);
+
+      return [{ text, ...(style ? { style } : {}) }];
+    }),
+  ).resize();
 }
 
 function getProduct(productId) {
@@ -529,15 +546,13 @@ async function showInvoice(ctx) {
         : `💰 مبلغ قابل پرداخت: ${formatPrice(pricing.finalPrice)}\n\n`) +
       `توجه: با فعال‌سازی خرید روی Username قبلی، حجم و اعتبار قبلی حذف و سرویس جدید جایگزین می‌شود.\n\n` +
       `اطلاعات را بررسی و سفارش را ثبت کن.`,
-    Markup.inlineKeyboard([
-      [successButton('تأیید و ثبت سفارش', 'confirm_order')],
-      [primaryButton('🔄 تغییر نام کاربـری ', 'change_username')],
-      [
-        pricing.discount
-          ? dangerButton('حذف کد تخفیف', 'remove_discount')
-          : primaryButton('🎟 وارد کردن کد تخفیف', 'enter_discount'),
-      ],
-      [backButton('لغو خرید', 'cancel_purchase')],
+    fullWidthKeyboard([
+      { text: 'تأیید و ثبت سفارش', style: 'success' },
+      { text: '🔄 تغییر نام کاربری', style: 'primary' },
+      pricing.discount
+        ? { text: 'حذف کد تخفیف', style: 'danger' }
+        : { text: '🎟 وارد کردن کد تخفیف', style: 'primary' },
+      { text: 'لغو خرید', style: 'danger' },
     ]),
   );
 }
@@ -1264,20 +1279,59 @@ bot.on('text', async (ctx, next) => {
       return ctx.reply('این سفارش پیدا نشد یا پرداختش قبلاً تأیید شده است. شناسه سفارش ناقص دیگری وارد کن یا /cancel را بزن.');
     }
 
-    delete ctx.session.orderDeletion;
     const isUnderReview = order.status === 'payment_review';
+    ctx.session.orderDeletion = { step: 'choose_action', orderId, isUnderReview };
+
     return ctx.reply(
       isUnderReview
         ? `رسید سفارش #${orderId} ارسال شده و در انتظار بررسی ادمین است. در صورت نیاز می‌توانی فقط آن را حذف کنی.`
         : `سفارش #${orderId} پیدا شد. می‌توانی پرداخت را ادامه بدهی یا سفارش را کامل حذف کنی.`,
-      Markup.inlineKeyboard([
-        ...(isUnderReview
-          ? []
-          : [[successButton('ادامه سفارش و مشاهده پرداخت', `resume_order_${orderId}`)]]),
-        [dangerButton('حذف کامل سفارش', `delete_order_${orderId}`)],
-        [backButton('انصراف', 'main_menu')],
+      fullWidthKeyboard([
+        ...(!isUnderReview ? [{ text: 'ادامه سفارش و مشاهده پرداخت', style: 'success' }] : []),
+        { text: 'حذف کامل سفارش', style: 'danger' },
+        { text: '🔙 بازگشت به منوی اصلی', style: 'primary' },
       ]),
     );
+  }
+
+  if (ctx.session?.orderDeletion?.step === 'choose_action') {
+    const { orderId, isUnderReview } = ctx.session.orderDeletion;
+    const order = getOrder(orderId);
+
+    if (text === '🔙 بازگشت به منوی اصلی') {
+      delete ctx.session.orderDeletion;
+      return ctx.reply('منوی اصلی:', mainMenu());
+    }
+
+    if (text === 'حذف کامل سفارش') {
+      if (!order || Number(order.telegram_user_id) !== Number(ctx.from.id) || !deleteUnapprovedOrder(orderId, ctx.from.id)) {
+        return ctx.reply('این سفارش دیگر قابل حذف نیست.', mainMenu());
+      }
+
+      delete ctx.session.orderDeletion;
+      return ctx.reply(`سفارش #${orderId} حذف شد.`, mainMenu());
+    }
+
+    if (text === 'ادامه سفارش و مشاهده پرداخت' && !isUnderReview) {
+      if (
+        !order ||
+        Number(order.telegram_user_id) !== Number(ctx.from.id) ||
+        !['awaiting_payment', 'rejected'].includes(order.status) ||
+        !['unpaid', 'rejected'].includes(order.payment_status)
+      ) {
+        return ctx.reply('این سفارش دیگر قابل ادامه نیست.', mainMenu());
+      }
+
+      delete ctx.session.orderDeletion;
+      try {
+        return await sendPaymentInvoice(ctx, order);
+      } catch (error) {
+        console.error('Resume order invoice error:', error);
+        return ctx.reply('ارسال اطلاعات پرداخت انجام نشد. با پشتیبانی تماس بگیر.');
+      }
+    }
+
+    return ctx.reply('یکی از گزینه‌های نمایش‌داده‌شده را انتخاب کن.');
   }
 
   if (ctx.session?.renewal?.step === 'awaiting_order_id') {
@@ -1318,6 +1372,34 @@ bot.on('text', async (ctx, next) => {
         [backButton('لغو تمدید', 'renew_cancel')],
       ]),
     );
+  }
+
+  if (keyboardPurchase?.step === 'confirm') {
+    if (text === 'تأیید و ثبت سفارش') {
+      return confirmOrder(ctx);
+    }
+
+    if (text === '🔄 تغییر نام کاربری') {
+      delete keyboardPurchase.username;
+      delete keyboardPurchase.profileInboundId;
+      delete keyboardPurchase.profileSubId;
+      return showUsernameOptions(ctx);
+    }
+
+    if (text === '🎟 وارد کردن کد تخفیف') {
+      keyboardPurchase.step = 'awaiting_discount_code';
+      return ctx.reply('🎟 کد تخفیف را ارسال کن یا /cancel را بزن.');
+    }
+
+    if (text === 'حذف کد تخفیف') {
+      delete keyboardPurchase.discountCode;
+      return showInvoice(ctx);
+    }
+
+    if (text === 'لغو خرید') {
+      clearPurchase(ctx);
+      return ctx.reply('خرید لغو شد.', mainMenu());
+    }
   }
 
   if (keyboardPurchase?.step === 'awaiting_discount_code') {
@@ -1479,27 +1561,35 @@ bot.action('change_username', async (ctx) => {
 // Purchase: confirm order
 // --------------------------------------------------
 
-bot.action('confirm_order', async (ctx) => {
+async function sendOrderFeedback(ctx, message, showAlert = false) {
+  if (ctx.callbackQuery) {
+    return ctx.answerCbQuery(message, { show_alert: showAlert });
+  }
+
+  return ctx.reply(message);
+}
+
+async function confirmOrder(ctx) {
   const purchase = ctx.session?.purchase;
 
   if (!purchase || purchase.step !== 'confirm' || !purchase.productId || !purchase.username || !Number.isInteger(purchase.limitIp)) {
-    return ctx.answerCbQuery('اطلاعات سفارش ناقص است.', { show_alert: true });
+    return sendOrderFeedback(ctx, 'اطلاعات سفارش ناقص است.', true);
   }
 
   if (!(await ensureRequiredChannelMembership(ctx))) {
-    return ctx.answerCbQuery('ابتدا عضو کانال شو.', { show_alert: true });
+    return sendOrderFeedback(ctx, 'ابتدا عضو کانال شو.', true);
   }
 
   const product = getProduct(purchase.productId);
 
   if (!product) {
-    return ctx.answerCbQuery('محصول پیدا نشد.', { show_alert: true });
+    return sendOrderFeedback(ctx, 'محصول پیدا نشد.', true);
   }
 
   const existingOpenOrder = getUserOrders(ctx.from.id).find((order) => ['awaiting_payment', 'payment_review'].includes(order.status));
 
   if (existingOpenOrder) {
-    return ctx.answerCbQuery(`ابتدا وضعیت سفارش ${existingOpenOrder.id} را مشخص کن.`, { show_alert: true });
+    return sendOrderFeedback(ctx, `ابتدا وضعیت سفارش ${existingOpenOrder.id} را مشخص کن.`, true);
   }
 
   let profile = null;
@@ -1508,12 +1598,12 @@ bot.action('confirm_order', async (ctx) => {
     profile = getUserProfile(ctx.from.id, purchase.username);
 
     if (!profile) {
-      return ctx.answerCbQuery('Username انتخاب‌شده معتبر نیست.', { show_alert: true });
+      return sendOrderFeedback(ctx, 'Username انتخاب‌شده معتبر نیست.', true);
     }
   } else if (isUsernameTaken(purchase.username)) {
-    return ctx.answerCbQuery('این Username قبلاً استفاده شده است. آن را از فهرست Usernameهای قبلی انتخاب کن.', { show_alert: true });
+    return sendOrderFeedback(ctx, 'این Username قبلاً استفاده شده است. آن را از فهرست Usernameهای قبلی انتخاب کن.', true);
   } else if (!canCreateNewUsername(ctx.from.id)) {
-    return ctx.answerCbQuery(`حداکثر ${MAX_SERVICE_PROFILES} Username یکتا مجاز است.`, { show_alert: true });
+    return sendOrderFeedback(ctx, `حداکثر ${MAX_SERVICE_PROFILES} Username یکتا مجاز است.`, true);
   }
 
   const selectedInboundId = Number(product.inboundId);
@@ -1523,7 +1613,7 @@ bot.action('confirm_order', async (ctx) => {
 
   if (purchase.discountCode && !pricing.discount) {
     delete purchase.discountCode;
-    await ctx.answerCbQuery('این کد دیگر قابل استفاده نیست؛ پیش‌فاکتور به‌روز شد.', { show_alert: true });
+    await sendOrderFeedback(ctx, 'این کد دیگر قابل استفاده نیست؛ پیش‌فاکتور به‌روز شد.', true);
     return showInvoice(ctx);
   }
 
@@ -1550,12 +1640,12 @@ bot.action('confirm_order', async (ctx) => {
   } catch (error) {
     console.error('Create order failed:', error);
 
-    return ctx.answerCbQuery('ثبت سفارش انجام نشد. اطلاعات سفارش را بررسی کن.', { show_alert: true });
+    return sendOrderFeedback(ctx, 'ثبت سفارش انجام نشد. اطلاعات سفارش را بررسی کن.', true);
   }
 
   clearPurchase(ctx);
 
-  await ctx.answerCbQuery('سفارش ثبت شد.');
+  if (ctx.callbackQuery) await ctx.answerCbQuery('سفارش ثبت شد.');
 
   try {
     await sendPaymentInvoice(ctx, order);
@@ -1564,7 +1654,9 @@ bot.action('confirm_order', async (ctx) => {
 
     await ctx.reply(`سفارش ${order.id} ثبت شد، اما اطلاعات پرداخت ارسال نشد. با پشتیبانی تماس بگیر.`);
   }
-});
+}
+
+bot.action('confirm_order', confirmOrder);
 
 bot.action(/^renew_confirm_(\d+)$/, async (ctx) => {
   const orderId = Number(ctx.match[1]);
