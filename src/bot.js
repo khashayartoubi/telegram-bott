@@ -212,22 +212,21 @@ function discountMatchesProduct(discount, product) {
 }
 
 function getDiscount({ code, userId, product, price }) {
-  const normalizedCode = String(code || '').trim().toUpperCase();
+  const normalizedCode = String(code || '')
+    .trim()
+    .toUpperCase();
   if (!normalizedCode) return null;
 
   let discount;
-  const firstPurchaseCode = String(FIRST_PURCHASE_DISCOUNT.code || '').trim().toUpperCase();
+  const firstPurchaseCode = String(FIRST_PURCHASE_DISCOUNT.code || '')
+    .trim()
+    .toUpperCase();
 
   if (firstPurchaseCode && normalizedCode === firstPurchaseCode) {
     if (!FIRST_PURCHASE_DISCOUNT.enabled || hasCompletedPurchase(userId) || Number(product.months) !== 1) return null;
     discount = FIRST_PURCHASE_DISCOUNT;
   } else {
-    discount = DISCOUNT_CODES.find(
-      (item) =>
-        String(item.code).trim().toUpperCase() === normalizedCode &&
-        item.enabled === true &&
-        discountMatchesProduct(item, product),
-    );
+    discount = DISCOUNT_CODES.find((item) => String(item.code).trim().toUpperCase() === normalizedCode && item.enabled === true && discountMatchesProduct(item, product));
   }
 
   if (!discount) return null;
@@ -348,10 +347,7 @@ async function showMyOrders(ctx) {
   const orders = getUserOrders(ctx.from.id);
 
   if (!orders.length) {
-    return ctx.reply(
-      'هنوز سفارشی ثبت نکرده‌ای.',
-      Markup.inlineKeyboard([[primaryButton('🧩 حذف یا ادامه سفارش‌های ناقص', 'manage_incomplete_order')], [backButton()]]),
-    );
+    return ctx.reply('هنوز سفارشی ثبت نکرده‌ای.', Markup.inlineKeyboard([[primaryButton('🧩 حذف یا ادامه سفارش‌های ناقص', 'manage_incomplete_order')], [backButton()]]));
   }
 
   const message = orders
@@ -374,9 +370,7 @@ async function showMyOrders(ctx) {
     .filter((order) => ['awaiting_payment', 'payment_review', 'rejected'].includes(order.status))
     .slice(0, 10)
     .flatMap((order) => [
-      ...(['awaiting_payment', 'rejected'].includes(order.status)
-        ? [[primaryButton(`✏️ ویرایش سفارش #${order.id}`, `edit_order_${order.id}`)]]
-        : []),
+      ...(['awaiting_payment', 'rejected'].includes(order.status) ? [[primaryButton(`✏️ ویرایش سفارش #${order.id}`, `edit_order_${order.id}`)]] : []),
       [dangerButton(`لغو سفارش #${order.id}`, `cancel_order_${order.id}`)],
     ]);
 
@@ -405,9 +399,7 @@ async function beginRenewal(ctx) {
       const product = getProduct(order.product_id);
       const orderId = `\u2066#${order.id}\u2069`;
       const username = `\u2066${order.xui_email || 'نامشخص'}\u2069`;
-      const traffic = order.unlimited
-        ? 'نامحدود'
-        : `\u2066${Number(order.traffic_gb)}\u2069 گیگابایت`;
+      const traffic = order.unlimited ? 'نامحدود' : `\u2066${Number(order.traffic_gb)}\u2069 گیگابایت`;
       const months = `\u2066${Number(order.duration_months)}\u2069 ماه`;
 
       return (
@@ -568,9 +560,7 @@ async function showInvoice(ctx) {
     fullWidthKeyboard([
       { text: 'تأیید و ثبت سفارش', style: 'success' },
       { text: '🔄 تغییر نام کاربری', style: 'primary' },
-      pricing.discount
-        ? { text: 'حذف کد تخفیف', style: 'danger' }
-        : { text: '🎟 وارد کردن کد تخفیف', style: 'primary' },
+      pricing.discount ? { text: 'حذف کد تخفیف', style: 'danger' } : { text: '🎟 وارد کردن کد تخفیف', style: 'primary' },
       { text: 'لغو خرید', style: 'danger' },
     ]),
   );
@@ -599,10 +589,7 @@ async function sendPaymentInvoice(ctx, order) {
     ? `اطلاعات کارت برای واریز در کانال زیر قرار دارد.\nلطفاً پیش از پرداخت، مبلغ و شمارهٔ کارت را همان‌جا بررسی کن.\n\n`
     : `شماره کارت:\n${cardNumber}\n\nبه نام:\n${cardOwner}\n\n`;
 
-  const buttons = [
-    ...(cardChannelUrl ? [[primaryUrlButton('مشاهده شماره کارت', cardChannelUrl)]] : []),
-    [backButton('لغو سفارش', `cancel_order_${order.id}`)],
-  ];
+  const buttons = [...(cardChannelUrl ? [[primaryUrlButton('مشاهده شماره کارت', cardChannelUrl)]] : []), [backButton('لغو سفارش', `cancel_order_${order.id}`)]];
 
   await ctx.reply(
     `${order.is_renewal ? '🔄 اطلاعات پرداخت تمدید اشتراک' : '💳 اطلاعات پرداخت سفارش شما'}\n\n` +
@@ -645,9 +632,7 @@ function getProtocolLinkDeliveries(chatId, protocolUrls = {}) {
     ['shadowsocks', texts.delivery.shadowsocksTitle, '📋 کپی لینک Shadowsocks'],
   ];
 
-  return protocols
-    .filter(([protocol]) => protocolUrls[protocol])
-    .map(([protocol, title, copyButtonText]) => sendLink(chatId, title, protocolUrls[protocol], copyButtonText));
+  return protocols.filter(([protocol]) => protocolUrls[protocol]).map(([protocol, title, copyButtonText]) => sendLink(chatId, title, protocolUrls[protocol], copyButtonText));
 }
 
 async function sendSubscriptionAddLink(chatId, subscriptionUrl) {
@@ -763,9 +748,7 @@ async function createAndDeliverService(orderId, adminCtx) {
       trafficGb,
       limitIp: Number(order.limit_ip),
       countryCode: order.country || product.country,
-      ...(renewalTargets
-        ? { targetTotalGB: renewalTargets.totalGB, targetExpiryTime: renewalTargets.expiryTime }
-        : {}),
+      ...(renewalTargets ? { targetTotalGB: renewalTargets.totalGB, targetExpiryTime: renewalTargets.expiryTime } : {}),
     });
 
     // Save or update the user's service profile.
@@ -983,10 +966,7 @@ async function showProductSelector(ctx) {
   ctx.session.purchase = { step: 'country' };
   await ctx.reply(
     '🌍 لوکیشن موردنظرت رو انتخاب کن:',
-    Markup.inlineKeyboard([
-      ...countries.map((country) => [primaryButton(`${country.flag} ${country.name}`, `country_${country.code}`)]),
-      [backButton('🔙 بازگشت به منوی اصلی')],
-    ]),
+    Markup.inlineKeyboard([...countries.map((country) => [primaryButton(`${country.flag} ${country.name}`, `country_${country.code}`)]), [backButton('🔙 بازگشت به منوی اصلی')]]),
   );
 }
 
@@ -1386,10 +1366,7 @@ bot.on('text', async (ctx, next) => {
         `پلن تمدید: ${product.trafficLabel} | ${product.duration}\n` +
         `مبلغ تمدید: ${formatPrice(renewalPrice)}\n\n` +
         `اعتبار باقی‌مانده به زمان جدید اضافه می‌شود و حجم باقی‌مانده همراه با ${product.trafficLabel} حجم جدید حفظ خواهد شد.`,
-      Markup.inlineKeyboard([
-        [successButton('تأیید و ثبت سفارش تمدید', `renew_confirm_${order.id}`)],
-        [backButton('لغو تمدید', 'renew_cancel')],
-      ]),
+      Markup.inlineKeyboard([[successButton('تأیید و ثبت سفارش تمدید', `renew_confirm_${order.id}`)], [backButton('لغو تمدید', 'renew_cancel')]]),
     );
   }
 
@@ -1790,7 +1767,9 @@ bot.action('manage_incomplete_order', async (ctx) => {
   delete ctx.session.support;
   delete ctx.session.renewal;
   ctx.session.orderDeletion = { step: 'awaiting_order_id' };
-  await ctx.reply('شناسه سفارش ناقص را وارد کن. سپس می‌توانی همان سفارش را ادامه بدهی یا آن را حذف کنی. فقط سفارش‌هایی که پرداختشان هنوز تأیید نشده قابل مدیریت هستند. برای انصراف /cancel را بزن.');
+  await ctx.reply(
+    'شناسه سفارش ناقص را وارد کن. سپس می‌توانی همان سفارش را ادامه بدهی یا آن را حذف کنی. فقط سفارش‌هایی که پرداختشان هنوز تأیید نشده قابل مدیریت هستند. برای انصراف /cancel را بزن.',
+  );
 });
 
 bot.action(/^resume_order_(\d+)$/, async (ctx) => {
@@ -1885,10 +1864,7 @@ bot.action(/^edit_order_(\d+)$/, async (ctx) => {
 
   await ctx.reply(
     `سفارش ${orderId} لغو شد و می‌توانی نسخهٔ جدید آن را بسازی.\n\n⏳ مدت اشتراک را انتخاب کن:`,
-    Markup.inlineKeyboard([
-      ...durations.map((months) => [primaryButton(`${months} ماهه`, `duration_${country.code}_${months}`)]),
-      [backButton('لغو خرید', 'cancel_purchase')],
-    ]),
+    Markup.inlineKeyboard([...durations.map((months) => [primaryButton(`${months} ماهه`, `duration_${country.code}_${months}`)]), [backButton('لغو خرید', 'cancel_purchase')]]),
   );
 });
 
@@ -1955,10 +1931,7 @@ bot.on('photo', async (ctx) => {
 
     await ctx.telegram.sendPhoto(ADMIN_ID, photo.file_id, {
       caption,
-      reply_markup: Markup.inlineKeyboard([
-        [successButton('تأیید پرداخت', `payment_approve_${order.id}`)],
-        [dangerButton('رد پرداخت', `payment_reject_${order.id}`)],
-      ]).reply_markup,
+      reply_markup: Markup.inlineKeyboard([[successButton('تأیید پرداخت', `payment_approve_${order.id}`)], [dangerButton('رد پرداخت', `payment_reject_${order.id}`)]]).reply_markup,
     });
   } catch (error) {
     console.error('Payment receipt error:', error);
@@ -2171,7 +2144,7 @@ async function startSupport(ctx) {
       `🕘 ساعت پاسخگویی پشتیبانی: هر روز از ساعت ۹ صبح تا ۱۰ شب\n\n` +
       `📩 می‌تونی سوال یا درخواستت رو همین‌جا از طریق ربات ارسال کنی تا در اولین فرصت بررسی و پاسخ داده بشه.\n\n` +
       `💬 برای ارتباط سریع‌تر و دریافت پشتیبانی مستقیم، از طریق آیدی زیر با ما در ارتباط باش:\n\n` +
-      `🆔 @vpanetsupprot\n\n` +
+      `🆔 @vpanetsupport\n\n` +
       `منتظر پیام‌هات هستیم ❤️\n\n` +
       `✍️ پیامت رو ارسال کن یا برای بازگشت، دکمه «❌ انصراف» رو بزن.`,
     Markup.inlineKeyboard([[primaryUrlButton('💬 ارتباط مستقیم با پشتیبانی', SUPPORT.directUrl)], [dangerButton('انصراف', 'support_cancel')]]),
