@@ -373,7 +373,19 @@ async function updateClient(inboundId, client) {
 }
 
 async function createOrUpdateClient(options) {
-  const { email, subId, inboundId, telegramId, durationDays, trafficGb = 0, limitIp = 0, countryCode, targetTotalGB, targetExpiryTime } = options;
+  const {
+    email,
+    subId,
+    inboundId,
+    inboundIds = [],
+    telegramId,
+    durationDays,
+    trafficGb = 0,
+    limitIp = 0,
+    countryCode,
+    targetTotalGB,
+    targetExpiryTime,
+  } = options;
 
   const existing = await findClient(email);
 
